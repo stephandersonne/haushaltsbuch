@@ -30,8 +30,10 @@ const S = {
   loaded: { monate: false, buchungen: false },
   view: 'uebersicht', monat: thisMonth(), jahr: new Date().getFullYear(),
   filter: { q: '', monat: '', typ: '' },
-  csv: null, online: navigator.onLine
+  csv: null, online: navigator.onLine, widgetToken: null
 };
+let lastWidgetJson = '';
+let widgetTimer = null;
 let unsubs = [];
 
 /* ---------- Helpers ---------- */
@@ -63,6 +65,31 @@ function calc(mk) {
   return { exists: !!m, ein, fix, flex, einmal, sonder, nachFix, ausgegeben: flex + einmal - sonder, saldo: round2(nachFix - flex - einmal + sonder), b };
 }
 
+/* ---------- Widget-Zusammenfassung ---------- */
+// Schreibt eine kleine Zusammenfassung (aktueller + nächster Monat) in widget/{token}.
+// Nur dieses eine Dokument ist ohne Login lesbar, und nur wer den geheimen Schlüssel kennt.
+function widgetSummary(mk) {
+  const c = calc(mk);
+  const [y, m] = mk.split('-').map(Number);
+  const days = new Date(y, m, 0).getDate();
+  const tage = Array(days).fill(0);
+  c.b.filter((x) => x.typ === 'flex').forEach((x) => { const d = +x.datum.slice(8, 10); if (d >= 1 && d <= days) tage[d - 1] = round2(tage[d - 1] + x.betrag); });
+  const kategorien = S.kategorien.flex.map((k) => ({ name: k, ausg: round2(c.b.filter((x) => x.typ === 'flex' && x.kat === k).reduce((s, x) => s + x.betrag, 0)) }));
+  return { angelegt: c.exists, verfuegbar: round2(c.nachFix), ausgegeben: round2(c.flex), einmal: round2(c.einmal), sonder: round2(c.sonder), noch: c.saldo, kategorien, tage };
+}
+function scheduleWidget() {
+  clearTimeout(widgetTimer);
+  widgetTimer = setTimeout(writeWidget, 1500);
+}
+async function writeWidget() {
+  if (!S.widgetToken || !S.loaded.monate || !S.loaded.buchungen || !Object.keys(S.monate).length) return;
+  const now = thisMonth();
+  const monate = { [now]: widgetSummary(now), [shiftMonth(now, 1)]: widgetSummary(shiftMonth(now, 1)) };
+  const json = JSON.stringify(monate);
+  if (json === lastWidgetJson) return;
+  try { await setDoc(doc(db, 'widget', S.widgetToken), { json, stand: new Date().toISOString() }); lastWidgetJson = json; } catch (e) { /* offline: nächster Versuch bei der nächsten Änderung */ }
+}
+
 /* ---------- Auth ---------- */
 onAuthStateChanged(auth, (u) => {
   S.user = u; S.authReady = true; S.error = '';
@@ -75,14 +102,17 @@ function subscribe() {
   const onErr = (e) => { S.error = e.code === 'permission-denied' ? 'Kein Zugriff auf die Datenbank. Stimmt die E-Mail-Adresse in den Firestore-Regeln?' : (e.message || String(e)); render(); };
   unsubs.push(onSnapshot(collection(db, 'monate'), (snap) => {
     const o = {}; snap.forEach((d) => { const v = d.data(); o[d.id] = { einnahmen: v.einnahmen || [], fix: v.fix || [] }; });
-    S.monate = o; S.loaded.monate = true; render();
+    S.monate = o; S.loaded.monate = true; render(); scheduleWidget();
   }, onErr));
   unsubs.push(onSnapshot(collection(db, 'buchungen'), (snap) => {
     const a = []; snap.forEach((d) => a.push({ id: d.id, ...d.data() }));
     a.sort((x, y) => (y.datum || '').localeCompare(x.datum || '') || (y.erstellt || 0) - (x.erstellt || 0));
-    S.buchungen = a; S.loaded.buchungen = true; render();
+    S.buchungen = a; S.loaded.buchungen = true; render(); scheduleWidget();
   }, onErr));
   unsubs.push(onSnapshot(doc(db, 'einstellungen', 'regeln'), (d) => { S.regeln = d.exists() ? (d.data().regeln || []) : []; render(); }, onErr));
+  unsubs.push(onSnapshot(doc(db, 'einstellungen', 'widget'), (d) => { S.widgetToken = d.exists() ? d.data().token : null; scheduleWidget(); }, onErr));
+  const hm = location.hash.match(/widget=([A-Za-z0-9_-]{16,64})/);
+  if (hm) { setDoc(doc(db, 'einstellungen', 'widget'), { token: hm[1] }).then(() => toast('Widget verbunden')); history.replaceState(null, '', location.pathname); }
   unsubs.push(onSnapshot(doc(db, 'einstellungen', 'kategorien'), (d) => {
     S.kategorien = d.exists() ? { ...DEFAULT_KAT, ...d.data() } : DEFAULT_KAT; render();
   }, onErr));
