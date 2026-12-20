@@ -106,11 +106,13 @@ onAuthStateChanged(auth, (u) => {
 
 function subscribe() {
   const onErr = (e) => { S.error = e.code === 'permission-denied' ? 'Kein Zugriff auf die Datenbank. Stimmt die E-Mail-Adresse in den Firestore-Regeln?' : (e.message || String(e)); render(); };
-  unsubs.push(onSnapshot(collection(db, 'monate'), (snap) => {
+  unsubs.push(onSnapshot(collection(db, 'monate'), { includeMetadataChanges: true }, (snap) => {
+    S.pendingM = snap.metadata.hasPendingWrites;
     const o = {}; snap.forEach((d) => { const v = d.data(); o[d.id] = { einnahmen: v.einnahmen || [], fix: v.fix || [] }; });
     S.monate = o; S.loaded.monate = true; render(); scheduleWidget();
   }, onErr));
-  unsubs.push(onSnapshot(collection(db, 'buchungen'), (snap) => {
+  unsubs.push(onSnapshot(collection(db, 'buchungen'), { includeMetadataChanges: true }, (snap) => {
+    S.pendingB = snap.metadata.hasPendingWrites;
     const a = []; snap.forEach((d) => a.push({ id: d.id, ...d.data() }));
     a.sort((x, y) => (y.datum || '').localeCompare(x.datum || '') || (y.erstellt || 0) - (x.erstellt || 0));
     S.buchungen = a; S.loaded.buchungen = true; render(); scheduleWidget();
@@ -190,8 +192,11 @@ function verifyView() {
   </div></div>`;
 }
 
+function syncNote() {
+  return (S.pendingB || S.pendingM) ? '<div class="msg" style="margin-bottom:14px">Noch nicht gespeichert: Deine letzten Änderungen warten auf die Verbindung zum Server. Lass die Seite offen, bis dieser Hinweis verschwindet.</div>' : '';
+}
 function monthHeader(extra = '') {
-  return `<div class="head">
+  return `${syncNote()}<div class="head">
     <div class="month-nav">
       <button class="round" data-act="mon" data-d="-1" aria-label="Vormonat">‹</button>
       <h1>${monthLabel(S.monat)}</h1>
@@ -486,7 +491,7 @@ async function saveEntry() {
   const data = { datum: d.datum, monat: d.datum.slice(0, 7), betrag: round2(d.betrag), typ: d.typ, kat: d.kat, text: (d.text || '').trim(), pay: d.pay || 'konto', quelle: d.quelle || 'manuell', erstellt: d.erstellt || Date.now() };
   if (d.csvKey) data.csvKey = d.csvKey;
   document.getElementById('dlg').close();
-  setDoc(doc(db, 'buchungen', id), data).catch((e) => toast('Fehler: ' + e.message));
+  setDoc(doc(db, 'buchungen', id), data).catch((e) => { S.error = 'Speichern fehlgeschlagen: ' + (e.message || e); render(); });
   toast(S.online ? 'Gespeichert' : 'Gespeichert (wird synchronisiert, sobald du online bist)');
   if (!S.monate[data.monat]) toast(`Hinweis: ${monthLabel(data.monat)} ist noch nicht angelegt`);
 }
