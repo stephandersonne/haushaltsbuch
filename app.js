@@ -22,6 +22,9 @@ const DEFAULT_KAT = {
   fixGruppen: ['Haushalt / GK', 'Schulden + Sparen', 'Auto / Leasing', 'DSL / Handy', 'Streaming / Abos', 'Johanna', 'Versicherungen', 'Bank / Sonstiges']
 };
 const TYP_LABEL = { flex: 'Ausgabe', einmal: 'Einmalig', sonder: 'Einnahme' };
+// Ab diesem Monat wird der Rest des Vormonats automatisch übertragen.
+// Davor stammen die Monate aus Excel; der Übertrag in den Dezember 2026 ist eine normale Einnahme-Buchung.
+const UEBERTRAG_AB = '2027-01';
 
 /* ---------- State ---------- */
 const S = {
@@ -62,7 +65,10 @@ function calc(mk) {
   const einmal = b.filter((x) => x.typ === 'einmal').reduce((s, x) => s + x.betrag, 0);
   const sonder = b.filter((x) => x.typ === 'sonder').reduce((s, x) => s + x.betrag, 0);
   const nachFix = ein + fix;
-  return { exists: !!m, ein, fix, flex, einmal, sonder, nachFix, ausgegeben: flex + einmal - sonder, saldo: round2(nachFix - flex - einmal + sonder), b };
+  const saldoMonat = round2(nachFix - flex - einmal + sonder);
+  const prev = shiftMonth(mk, -1);
+  const uebertrag = m && mk >= UEBERTRAG_AB && S.monate[prev] ? calc(prev).saldo : 0;
+  return { exists: !!m, ein, fix, flex, einmal, sonder, nachFix, uebertrag, verfuegbar: round2(nachFix + uebertrag), ausgegeben: flex + einmal - sonder, saldoMonat, saldo: round2(saldoMonat + uebertrag), b };
 }
 
 /* ---------- Widget-Zusammenfassung ---------- */
@@ -75,7 +81,7 @@ function widgetSummary(mk) {
   const tage = Array(days).fill(0);
   c.b.filter((x) => x.typ === 'flex').forEach((x) => { const d = +x.datum.slice(8, 10); if (d >= 1 && d <= days) tage[d - 1] = round2(tage[d - 1] + x.betrag); });
   const kategorien = S.kategorien.flex.map((k) => ({ name: k, ausg: round2(c.b.filter((x) => x.typ === 'flex' && x.kat === k).reduce((s, x) => s + x.betrag, 0)) }));
-  return { angelegt: c.exists, verfuegbar: round2(c.nachFix), ausgegeben: round2(c.flex), einmal: round2(c.einmal), sonder: round2(c.sonder), noch: c.saldo, kategorien, tage };
+  return { angelegt: c.exists, verfuegbar: c.verfuegbar, ausgegeben: round2(c.flex), einmal: round2(c.einmal), sonder: round2(c.sonder), noch: c.saldo, kategorien, tage };
 }
 function scheduleWidget() {
   clearTimeout(widgetTimer);
@@ -220,7 +226,7 @@ const VIEWS = {
       c.b.filter((x) => x.typ === 'flex').forEach((x) => { cats[x.kat] = (cats[x.kat] || 0) + x.betrag; });
       const catList = Object.entries(cats).sort((a, b) => b[1] - a[1]);
       const max = catList.length ? catList[0][1] : 1;
-      const pct = c.nachFix > 0 ? Math.min(100, Math.max(0, (c.ausgegeben / c.nachFix) * 100)) : 100;
+      const pct = c.verfuegbar > 0 ? Math.min(100, Math.max(0, (c.ausgegeben / c.verfuegbar) * 100)) : 100;
       const isNow = S.monat === thisMonth();
       const [y, m] = S.monat.split('-').map(Number);
       const left = isNow ? new Date(y, m, 0).getDate() - new Date().getDate() : null;
@@ -232,10 +238,10 @@ const VIEWS = {
             <span class="lbl">Noch verfügbar</span>
             <span class="big ${c.saldo < 0 ? 'neg' : ''}">${eur(c.saldo, true)}</span>
             <div class="track"><div style="width:${pct}%"></div></div>
-            <span class="sub">${eur(c.ausgegeben, true)} von ${eur(c.nachFix, true)} ausgegeben${left !== null ? ` · noch ${left} Tage` : ''}</span>
+            <span class="sub">${eur(c.ausgegeben, true)} von ${eur(c.verfuegbar, true)} ausgegeben${c.uebertrag ? ` · inkl. ${eur(c.uebertrag, true)} Übertrag aus ${monthLabel(shiftMonth(S.monat, -1), true).replace('.', '')}` : ''}${left !== null ? ` · noch ${left} Tage` : ''}</span>
           </div>
           <div class="grid4">
-            <div class="tile"><span>Einnahmen</span><span>${eur(c.ein, true)}</span></div>
+            <div class="tile"><span>Einnahmen${c.uebertrag ? ' + Übertrag' : ''}</span><span>${eur(c.ein + c.uebertrag, true)}</span></div>
             <div class="tile"><span>Fixkosten</span><span>${eur(-c.fix, true)}</span></div>
             <div class="tile"><span>Flexibel</span><span>${eur(c.flex, true)}</span></div>
             <div class="tile"><span>Einmalig${c.sonder ? ' (abzgl. Einnahmen)' : ''}</span><span>${eur(c.einmal - c.sonder, true)}</span></div>
@@ -335,7 +341,8 @@ const VIEWS = {
     return loadingOr(() => {
       const y = S.jahr;
       const months = Array.from({ length: 12 }, (_, i) => `${y}-${String(i + 1).padStart(2, '0')}`).filter((m) => S.monate[m]);
-      const rows = months.map((m) => ({ m, ...calc(m), plan: m > thisMonth() }));
+      // Saldo hier ohne Übertrag, damit die Jahressumme nichts doppelt zählt.
+      const rows = months.map((m) => { const c = calc(m); return { m, ...c, saldo: c.saldoMonat, plan: m > thisMonth() }; });
       const tot = rows.reduce((a, r) => ({ ein: a.ein + r.ein, fix: a.fix + r.fix, flex: a.flex + r.flex, es: a.es + r.einmal - r.sonder, saldo: a.saldo + (r.plan ? 0 : r.saldo) }), { ein: 0, fix: 0, flex: 0, es: 0, saldo: 0 });
       const done = rows.filter((r) => !r.plan);
       const maxAbs = Math.max(1, ...done.map((r) => Math.abs(r.saldo)));
@@ -568,9 +575,10 @@ function parseIng(text, name) {
     const empf = c[ci.e] || ''; const vz = ci.vz >= 0 ? c[ci.vz] || '' : ''; const bt = ci.bt >= 0 ? c[ci.bt] || '' : '';
     const r = { datum, betrag, empf, text: vz, bt, key: merchantKey(empf), action: 'ign', status: '', hint: '' };
     const abs = Math.abs(betrag);
-    const dup = S.buchungen.find((b) => !used.has(b.id) && Math.abs(b.betrag - abs) < 0.005 && daysBetween(b.datum, datum) <= 3 && ((betrag < 0) === (b.typ !== 'sonder')));
+    const dup = S.buchungen.find((b) => !used.has(b.id) && b.pay !== 'bar' && Math.abs(b.betrag - abs) < 0.005 && daysBetween(b.datum, datum) <= 3 && ((betrag < 0) === (b.typ !== 'sonder')));
     const rule = ruleFor(`${empf} ${vz} ${bt}`);
-    if (dup) { used.add(dup.id); r.status = 'dup'; r.hint = `als „${dup.text || dup.kat}“`; }
+    if (/BARGELDAUSZAHLUNG|BAREINZAHLUNG/i.test(`${empf} ${bt}`)) { r.status = 'fix'; r.hint = 'Bargeld (zählt erst beim Ausgeben)'; }
+    else if (dup) { used.add(dup.id); r.status = 'dup'; r.hint = `als „${dup.text || dup.kat}“`; }
     else if (rule && rule.typ === 'fix') {
       const mk = datum.slice(0, 7); const m = S.monate[mk];
       const planned = !m || m.fix.some((f) => f.name.toUpperCase() === rule.kat.toUpperCase() || f.gruppe.toUpperCase() === rule.kat.toUpperCase());
