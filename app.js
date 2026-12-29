@@ -129,7 +129,7 @@ function subscribe() {
 }
 
 /* ---------- Korrektur-Link ---------- */
-// Format (base64url von UTF-8-JSON): { titel, add: [{datum, typ, kat, betrag, text, pay}], set: [{monat, typ, suche, betrag}] }
+// Format (base64url von UTF-8-JSON): { titel, add: [{datum, typ, kat, betrag, text, pay}], set: [{monat, typ, suche, betrag}], del: [{monat, typ, suche, betrag}] }
 // Nichts passiert ohne Bestätigung. Doppelt angetippt? Gleiche Buchung (Datum, Typ, Betrag) wird nicht nochmal angelegt.
 function decodeImport(h) {
   try {
@@ -141,13 +141,21 @@ async function maybeImport() {
   if (!importHash || !S.loaded.monate || !S.loaded.buchungen) return;
   const p = decodeImport(importHash); importHash = null;
   history.replaceState(null, '', location.pathname);
-  if (!p || (!Array.isArray(p.add) && !Array.isArray(p.set))) { toast('Der Korrektur-Link ist ungültig'); return; }
+  if (!p || (!Array.isArray(p.add) && !Array.isArray(p.set) && !Array.isArray(p.del))) { toast('Der Korrektur-Link ist ungültig'); return; }
   const add = (p.add || []).filter((x) => x && x.datum && TYP_LABEL[x.typ] && x.kat && x.betrag > 0);
   const set = (p.set || []).map((x) => ({ ...x, hit: S.buchungen.find((b) => b.monat === x.monat && b.typ === x.typ && `${b.text} ${b.kat}`.toLowerCase().includes(String(x.suche || '').toLowerCase())) })).filter((x) => x.hit && x.betrag > 0 && Math.abs(x.hit.betrag - x.betrag) >= 0.005);
-  const neu = add.filter((x) => !S.buchungen.some((b) => b.datum === x.datum && b.typ === x.typ && Math.abs(b.betrag - x.betrag) < 0.005));
+  // Gleicher Tag und Betrag gilt als schon erfasst, egal unter welcher Art oder Kategorie.
+  const neu = add.filter((x) => !S.buchungen.some((b) => b.datum === x.datum && Math.abs(b.betrag - x.betrag) < 0.005));
+  const used = new Set();
+  const del = (p.del || []).map((x) => {
+    const hit = S.buchungen.find((b) => !used.has(b.id) && b.monat === x.monat && (!x.typ || b.typ === x.typ) && Math.abs(b.betrag - x.betrag) < 0.005 && (!x.suche || `${b.text} ${b.kat}`.toLowerCase().includes(String(x.suche).toLowerCase())));
+    if (hit) used.add(hit.id);
+    return { ...x, hit };
+  }).filter((x) => x.hit);
   const lines = [
     ...neu.map((x) => `+ ${fmtDate(x.datum)} ${TYP_LABEL[x.typ]} ${eur(x.betrag)} · ${x.kat}${x.text ? ' · ' + x.text : ''}`),
-    ...set.map((x) => `✎ ${x.hit.text || x.hit.kat}: ${eur(x.hit.betrag)} → ${eur(x.betrag)}`)
+    ...set.map((x) => `✎ ${x.hit.text || x.hit.kat}: ${eur(x.hit.betrag)} → ${eur(x.betrag)}`),
+    ...del.map((x) => `− löschen: ${fmtDate(x.hit.datum)} ${x.hit.text || x.hit.kat} ${eur(x.hit.betrag)}`)
   ];
   if (!lines.length) { toast('Diese Korrekturen sind schon eingetragen'); return; }
   const ok = await confirmDlg(p.titel || 'Korrekturen übernehmen?', lines.join('\n'), `${lines.length} übernehmen`);
@@ -155,6 +163,7 @@ async function maybeImport() {
   const batch = writeBatch(db);
   for (const x of neu) batch.set(doc(db, 'buchungen', newId()), { datum: x.datum, monat: x.datum.slice(0, 7), betrag: round2(x.betrag), typ: x.typ, kat: x.kat, text: x.text || '', pay: x.pay === 'bar' ? 'bar' : 'konto', quelle: 'korrektur', erstellt: Date.now() });
   for (const x of set) batch.update(doc(db, 'buchungen', x.hit.id), { betrag: round2(x.betrag) });
+  for (const x of del) batch.delete(doc(db, 'buchungen', x.hit.id));
   await batch.commit();
   toast(`${lines.length} Korrekturen übernommen`);
 }
