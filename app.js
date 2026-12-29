@@ -36,6 +36,8 @@ const S = {
   csv: null, online: navigator.onLine, widgetToken: null
 };
 let lastWidgetJson = '';
+// Korrektur-Link (#import=…): wird beim Start gemerkt, nach dem Laden einmal zur Bestätigung angezeigt.
+let importHash = (location.hash.match(/import=([A-Za-z0-9_-]+)/) || [])[1] || null;
 let widgetTimer = null;
 let unsubs = [];
 
@@ -109,13 +111,13 @@ function subscribe() {
   unsubs.push(onSnapshot(collection(db, 'monate'), { includeMetadataChanges: true }, (snap) => {
     S.pendingM = snap.metadata.hasPendingWrites;
     const o = {}; snap.forEach((d) => { const v = d.data(); o[d.id] = { einnahmen: v.einnahmen || [], fix: v.fix || [] }; });
-    S.monate = o; S.loaded.monate = true; render(); scheduleWidget();
+    S.monate = o; S.loaded.monate = true; render(); scheduleWidget(); maybeImport();
   }, onErr));
   unsubs.push(onSnapshot(collection(db, 'buchungen'), { includeMetadataChanges: true }, (snap) => {
     S.pendingB = snap.metadata.hasPendingWrites;
     const a = []; snap.forEach((d) => a.push({ id: d.id, ...d.data() }));
     a.sort((x, y) => (y.datum || '').localeCompare(x.datum || '') || (y.erstellt || 0) - (x.erstellt || 0));
-    S.buchungen = a; S.loaded.buchungen = true; render(); scheduleWidget();
+    S.buchungen = a; S.loaded.buchungen = true; render(); scheduleWidget(); maybeImport();
   }, onErr));
   unsubs.push(onSnapshot(doc(db, 'einstellungen', 'regeln'), (d) => { S.regeln = d.exists() ? (d.data().regeln || []) : []; render(); }, onErr));
   unsubs.push(onSnapshot(doc(db, 'einstellungen', 'widget'), (d) => { S.widgetToken = d.exists() ? d.data().token : null; scheduleWidget(); }, onErr));
@@ -124,6 +126,37 @@ function subscribe() {
   unsubs.push(onSnapshot(doc(db, 'einstellungen', 'kategorien'), (d) => {
     S.kategorien = d.exists() ? { ...DEFAULT_KAT, ...d.data() } : DEFAULT_KAT; render();
   }, onErr));
+}
+
+/* ---------- Korrektur-Link ---------- */
+// Format (base64url von UTF-8-JSON): { titel, add: [{datum, typ, kat, betrag, text, pay}], set: [{monat, typ, suche, betrag}] }
+// Nichts passiert ohne Bestätigung. Doppelt angetippt? Gleiche Buchung (Datum, Typ, Betrag) wird nicht nochmal angelegt.
+function decodeImport(h) {
+  try {
+    const b = atob(h.replace(/-/g, '+').replace(/_/g, '/'));
+    return JSON.parse(new TextDecoder().decode(Uint8Array.from(b, (c) => c.charCodeAt(0))));
+  } catch { return null; }
+}
+async function maybeImport() {
+  if (!importHash || !S.loaded.monate || !S.loaded.buchungen) return;
+  const p = decodeImport(importHash); importHash = null;
+  history.replaceState(null, '', location.pathname);
+  if (!p || (!Array.isArray(p.add) && !Array.isArray(p.set))) { toast('Der Korrektur-Link ist ungültig'); return; }
+  const add = (p.add || []).filter((x) => x && x.datum && TYP_LABEL[x.typ] && x.kat && x.betrag > 0);
+  const set = (p.set || []).map((x) => ({ ...x, hit: S.buchungen.find((b) => b.monat === x.monat && b.typ === x.typ && `${b.text} ${b.kat}`.toLowerCase().includes(String(x.suche || '').toLowerCase())) })).filter((x) => x.hit && x.betrag > 0 && Math.abs(x.hit.betrag - x.betrag) >= 0.005);
+  const neu = add.filter((x) => !S.buchungen.some((b) => b.datum === x.datum && b.typ === x.typ && Math.abs(b.betrag - x.betrag) < 0.005));
+  const lines = [
+    ...neu.map((x) => `+ ${fmtDate(x.datum)} ${TYP_LABEL[x.typ]} ${eur(x.betrag)} · ${x.kat}${x.text ? ' · ' + x.text : ''}`),
+    ...set.map((x) => `✎ ${x.hit.text || x.hit.kat}: ${eur(x.hit.betrag)} → ${eur(x.betrag)}`)
+  ];
+  if (!lines.length) { toast('Diese Korrekturen sind schon eingetragen'); return; }
+  const ok = await confirmDlg(p.titel || 'Korrekturen übernehmen?', lines.join('\n'), `${lines.length} übernehmen`);
+  if (!ok) return;
+  const batch = writeBatch(db);
+  for (const x of neu) batch.set(doc(db, 'buchungen', newId()), { datum: x.datum, monat: x.datum.slice(0, 7), betrag: round2(x.betrag), typ: x.typ, kat: x.kat, text: x.text || '', pay: x.pay === 'bar' ? 'bar' : 'konto', quelle: 'korrektur', erstellt: Date.now() });
+  for (const x of set) batch.update(doc(db, 'buchungen', x.hit.id), { betrag: round2(x.betrag) });
+  await batch.commit();
+  toast(`${lines.length} Korrekturen übernommen`);
 }
 
 /* ---------- Render ---------- */
@@ -664,7 +697,7 @@ function confirmDlg(title, text, okLabel) {
   return new Promise((resolve) => {
     let dlg = document.getElementById('cdlg');
     if (!dlg) { dlg = document.createElement('dialog'); dlg.id = 'cdlg'; document.body.appendChild(dlg); }
-    dlg.innerHTML = `<div class="dlg"><h3>${esc(title)}</h3><div class="sub">${esc(text)}</div><div class="acts"><button class="btn ghost" id="c-no">Abbrechen</button><button class="btn red" id="c-ok">${esc(okLabel)}</button></div></div>`;
+    dlg.innerHTML = `<div class="dlg"><h3>${esc(title)}</h3><div class="sub" style="white-space:pre-line;font-size:13px;line-height:1.5">${esc(text)}</div><div class="acts"><button class="btn ghost" id="c-no">Abbrechen</button><button class="btn red" id="c-ok">${esc(okLabel)}</button></div></div>`;
     dlg.showModal();
     dlg.querySelector('#c-no').onclick = () => { dlg.close(); resolve(false); };
     dlg.querySelector('#c-ok').onclick = () => { dlg.close(); resolve(true); };
@@ -752,6 +785,7 @@ document.addEventListener('dragover', (ev) => { const d = ev.target.closest && e
 document.addEventListener('dragleave', (ev) => { const d = ev.target.closest && ev.target.closest('#drop'); if (d) d.classList.remove('over'); });
 document.addEventListener('drop', (ev) => { const d = ev.target.closest && ev.target.closest('#drop'); if (d) { ev.preventDefault(); loadCsvFile(ev.dataTransfer.files[0]); } });
 window.addEventListener('online', () => { S.online = true; render(); });
+window.addEventListener('hashchange', () => { const m = location.hash.match(/import=([A-Za-z0-9_-]+)/); if (m) { importHash = m[1]; maybeImport(); } });
 window.addEventListener('offline', () => { S.online = false; render(); });
 
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => {});
