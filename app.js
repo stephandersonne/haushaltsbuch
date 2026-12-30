@@ -78,13 +78,16 @@ function calc(mk) {
   return { exists: !!m, ein, fix, flex, einmal, sonder, nachFix, uebertrag, verfuegbar: round2(nachFix + uebertrag), ausgegeben: flex + einmal - sonder, saldoMonat, saldo: round2(saldoMonat + uebertrag), b };
 }
 
+// Kategorien, die jeden Monat ungefähr gleich anfallen (in den Einstellungen wählbar). Ohne Auswahl: alle außer Kleidung.
+function erwartetKats() { const e = S.kategorien.erwartet; return Array.isArray(e) ? e : S.kategorien.flex.filter((k) => k !== 'Kleidung'); }
 // Übliche Flexkosten je Kategorie: Durchschnitt der letzten 3 Monate mit flexiblen Ausgaben, auf 5 € gerundet.
 function ueblich(mk) {
   const months = [...new Set(S.buchungen.filter((x) => x.typ === 'flex' && x.monat < mk).map((x) => x.monat))].sort().slice(-3);
   const out = {};
   if (!months.length) return out;
   S.buchungen.filter((x) => x.typ === 'flex' && months.includes(x.monat)).forEach((x) => { out[x.kat] = (out[x.kat] || 0) + x.betrag; });
-  Object.keys(out).forEach((k) => { out[k] = Math.round(out[k] / months.length / 5) * 5; if (out[k] < 5) delete out[k]; });
+  const ok = erwartetKats();
+  Object.keys(out).forEach((k) => { out[k] = Math.round(out[k] / months.length / 5) * 5; if (out[k] < 5 || !ok.includes(k)) delete out[k]; });
   return out;
 }
 
@@ -479,6 +482,10 @@ const VIEWS = {
           <label class="f">Fixkosten-Bereiche<textarea class="i" id="k-fix" rows="5" style="padding:10px 12px">${esc(k.fixGruppen.join('\n'))}</textarea></label>
           <button class="btn small" data-act="katsave" style="width:max-content">Kategorien speichern</button>
         </div>
+        <div class="card stack"><h2>Regelmäßige Flexkosten</h2>
+          <div class="sub">Angehakte Kategorien zählen in der Übersicht bei „Noch zu erwarten“ (Ø der letzten 3 Monate).</div>
+          ${k.flex.map((name) => `<label class="remember"><input type="checkbox" data-change="erwartet" data-k="${esc(name)}" ${erwartetKats().includes(name) ? 'checked' : ''}> ${esc(name)}</label>`).join('')}
+        </div>
         <div class="card stack"><h2>Sicherung</h2>
           <div class="sub">Lädt alle Daten als Datei herunter. Beim Import wird alles durch den Inhalt der Datei ersetzt.</div>
           <div style="display:flex;gap:10px;flex-wrap:wrap">
@@ -820,7 +827,7 @@ document.addEventListener('click', async (ev) => {
       }
       case 'katsave': {
         const lines = (id) => document.getElementById(id).value.split('\n').map((s) => s.trim()).filter(Boolean);
-        await setDoc(doc(db, 'einstellungen', 'kategorien'), { flex: lines('k-flex'), einmal: lines('k-einmal'), fixGruppen: lines('k-fix') }); toast('Kategorien gespeichert'); break;
+        await setDoc(doc(db, 'einstellungen', 'kategorien'), { flex: lines('k-flex'), einmal: lines('k-einmal'), fixGruppen: lines('k-fix'), erwartet: erwartetKats() }); toast('Kategorien gespeichert'); break;
       }
       case 'backup': backup(); break;
       case 'export-csv': exportCsv(); break;
@@ -845,6 +852,7 @@ document.addEventListener('change', async (ev) => {
   try {
     if (c === 'fmonat') { S.filter.monat = t.value; render(); }
     else if (c === 'ftyp') { S.filter.typ = t.value; render(); }
+    else if (c === 'erwartet') { const set = new Set(erwartetKats()); if (t.checked) set.add(t.dataset.k); else set.delete(t.dataset.k); await setDoc(doc(db, 'einstellungen', 'kategorien'), { erwartet: S.kategorien.flex.filter((x) => set.has(x)) }, { merge: true }); toast(t.checked ? `${t.dataset.k} wird erwartet` : `${t.dataset.k} wird nicht mehr erwartet`); }
     else if (c === 'fixbetrag') { const v = parseAmount(t.value); if (isNaN(v)) { toast('Ungültiger Betrag'); render(); return; } await changeFix(t.dataset.kind, +t.dataset.i, v); }
     else if (c === 'csv') { await loadCsvFile(t.files[0]); }
     else if (c === 'csvact') { const r = S.csv.rows[+t.dataset.i]; r.action = t.value; if (r.status === 'dup' && t.value !== 'ign') r.status = 'neu'; render(); }
