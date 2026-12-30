@@ -1,5 +1,5 @@
 // Offline-Cache für die App-Dateien. Daten synchronisiert Firestore selbst.
-const CACHE = 'hb-v7';
+const CACHE = 'hb-v8';
 const FILES = ['./', './index.html', './style.css', './app.js', './firebase-config.js', './manifest.webmanifest',
   './lib/firebase-app.js', './lib/firebase-auth.js', './lib/firebase-firestore.js', './icons/icon.svg', './icons/icon-192.png'];
 self.addEventListener('install', (e) => { e.waitUntil(caches.open(CACHE).then((c) => c.addAll(FILES)).then(() => self.skipWaiting())); });

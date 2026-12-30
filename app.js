@@ -78,6 +78,16 @@ function calc(mk) {
   return { exists: !!m, ein, fix, flex, einmal, sonder, nachFix, uebertrag, verfuegbar: round2(nachFix + uebertrag), ausgegeben: flex + einmal - sonder, saldoMonat, saldo: round2(saldoMonat + uebertrag), b };
 }
 
+// Übliche Flexkosten je Kategorie: Durchschnitt der letzten 3 Monate mit flexiblen Ausgaben, auf 5 € gerundet.
+function ueblich(mk) {
+  const months = [...new Set(S.buchungen.filter((x) => x.typ === 'flex' && x.monat < mk).map((x) => x.monat))].sort().slice(-3);
+  const out = {};
+  if (!months.length) return out;
+  S.buchungen.filter((x) => x.typ === 'flex' && months.includes(x.monat)).forEach((x) => { out[x.kat] = (out[x.kat] || 0) + x.betrag; });
+  Object.keys(out).forEach((k) => { out[k] = Math.round(out[k] / months.length / 5) * 5; if (out[k] < 5) delete out[k]; });
+  return out;
+}
+
 /* ---------- Widget-Zusammenfassung ---------- */
 // Schreibt eine kleine Zusammenfassung (aktueller + nächster Monat) in widget/{token}.
 // Nur dieses eine Dokument ist ohne Login lesbar, und nur wer den geheimen Schlüssel kennt.
@@ -282,15 +292,21 @@ const VIEWS = {
       const c = calc(S.monat);
       const cats = {};
       c.b.filter((x) => x.typ === 'flex').forEach((x) => { cats[x.kat] = (cats[x.kat] || 0) + x.betrag; });
-      const catList = Object.entries(cats).sort((a, b) => b[1] - a[1]);
-      const max = catList.length ? catList[0][1] : 1;
+      const [y0, m0] = S.monat.split('-').map(Number);
+      const zeigeErw = S.monat >= budgetMonth();
+      const erw = zeigeErw ? ueblich(S.monat) : {};
+      const catList = [...new Set([...Object.keys(cats), ...Object.keys(erw)])].map((k) => [k, cats[k] || 0, erw[k] || 0]).sort((a, b) => Math.max(b[1], b[2]) - Math.max(a[1], a[2]));
+      const max = catList.length ? Math.max(1, ...catList.map((r) => Math.max(r[1], r[2]))) : 1;
+      const anteil = S.monat === thisMonth() ? (new Date(y0, m0, 0).getDate() - new Date().getDate() + 1) / new Date(y0, m0, 0).getDate() : S.monat > thisMonth() ? 1 : 0;
+      const offen = catList.map(([k, v, e]) => [k, Math.round(Math.max(0, e - v) * anteil / 5) * 5]).filter((r) => r[1] >= 5).sort((a, b) => b[1] - a[1]);
+      const offenSumme = offen.reduce((s, r) => s + r[1], 0);
       const pct = c.verfuegbar > 0 ? Math.min(100, Math.max(0, (c.ausgegeben / c.verfuegbar) * 100)) : 100;
       const isNow = S.monat === budgetMonth();
       const [y, m] = S.monat.split('-').map(Number);
       const left = isNow && S.monat === thisMonth() ? new Date(y, m, 0).getDate() - new Date().getDate() : null;
       const a = S.abschluss;
       const closed = a && S.monat <= a.bis;
-      const canClose = isNow && (new Date().getDate() >= 20 || thisMonth() > S.monat);
+      const canClose = isNow && (thisMonth() > S.monat || (thisMonth() === S.monat && new Date().getDate() >= 20));
       const closeBar = closed
         ? `<div class="msg" style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap"><span>Abgeschlossen${a.ab && S.monat === a.bis ? ` (Gehalt am ${fmtDate(a.ab)})` : ''} · Rest ist in den ${monthLabel(shiftMonth(S.monat, 1), true).replace('.', '')} übertragen</span>${S.monat === a.bis ? '<button class="btn ghost small" data-act="oeffnen">Wieder öffnen</button>' : ''}</div>`
         : canClose ? `<button class="btn ghost" data-act="abschliessen" style="width:100%">${monthLabel(S.monat, true).replace('.', '')} abschließen (Gehalt ist da)</button>` : '';
@@ -304,6 +320,7 @@ const VIEWS = {
             <div class="track"><div style="width:${pct}%"></div></div>
             <span class="sub">${eur(c.ausgegeben, true)} von ${eur(c.verfuegbar, true)} ausgegeben${c.uebertrag ? ` · inkl. ${eur(c.uebertrag, true)} Übertrag aus ${monthLabel(shiftMonth(S.monat, -1), true).replace('.', '')}` : ''}${left !== null ? ` · noch ${left} ${left === 1 ? 'Tag' : 'Tage'}` : ''}</span>
           </div>
+          ${zeigeErw && !closed && offen.length ? `<div class="msg"><b>Noch zu erwarten: ca. ${eur(offenSumme, true)}</b> (${offen.slice(0, 3).map(([k, v]) => `${esc(k)} ~${eur(v, true)}`).join(', ')}${offen.length > 3 ? ' …' : ''})<br>Danach frei: ca. <b>${eur(c.saldo - offenSumme, true)}</b></div>` : ''}
           ${closeBar}
           <div class="grid4">
             <div class="tile"><span>Einnahmen${c.uebertrag ? ' + Übertrag' : ''}</span><span>${eur(c.ein + c.uebertrag, true)}</span></div>
@@ -311,8 +328,8 @@ const VIEWS = {
             <div class="tile"><span>Flexibel</span><span>${eur(c.flex, true)}</span></div>
             <div class="tile"><span>Einmalig${c.sonder ? ' (abzgl. Einnahmen)' : ''}</span><span>${eur(c.einmal - c.sonder, true)}</span></div>
           </div>
-          <div class="card"><h2>Flexkosten nach Kategorie</h2>
-            ${catList.length ? catList.map(([k, v]) => `<div class="catrow"><div class="t"><span>${esc(k)}</span><b>${eur(v)}</b></div><div class="mini"><div style="width:${(v / max) * 100}%"></div></div></div>`).join('') : '<div class="sub">Noch keine flexiblen Ausgaben.</div>'}
+          <div class="card"><h2>Flexkosten nach Kategorie</h2>${zeigeErw && Object.keys(erw).length ? '<div class="sub" style="margin:-4px 0 10px">Heller Balken = üblich pro Monat (Ø der letzten 3 Monate)</div>' : ''}
+            ${catList.length ? catList.map(([k, v, e]) => `<div class="catrow"><div class="t"><span>${esc(k)}</span><span><b>${eur(v)}</b>${e ? ` <small class="muted">von ~${eur(e, true)}</small>` : ''}</span></div><div class="mini">${e ? `<div class="exp" style="width:${(e / max) * 100}%"></div>` : ''}<div style="width:${(v / max) * 100}%"></div></div></div>`).join('') : '<div class="sub">Noch keine flexiblen Ausgaben.</div>'}
           </div>
         </div>
         <div class="card"><h2>Buchungen im ${monthLabel(S.monat, true).replace('.', '')}</h2>

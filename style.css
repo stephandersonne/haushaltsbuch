@@ -81,6 +81,10 @@ h1, h2, h3 { margin: 0; }
 .catrow .t b { font-weight: 600; }
 .mini { height: 6px; border-radius: 3px; background: var(--line); }
 .mini > div { height: 6px; border-radius: 3px; background: var(--bar); }
+.mini { position: relative; }
+.mini > div { position: absolute; left: 0; top: 0; max-width: 100%; }
+.mini > .exp { opacity: .28; }
+.catrow small.muted { color: var(--muted, #8a8a8a); font-weight: 400; }
 
 /* Lists */
 .list { display: flex; flex-direction: column; }
