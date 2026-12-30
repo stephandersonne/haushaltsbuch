@@ -33,7 +33,8 @@ const S = {
   loaded: { monate: false, buchungen: false },
   view: 'uebersicht', monat: thisMonth(), jahr: new Date().getFullYear(),
   filter: { q: '', monat: '', typ: '' },
-  csv: null, online: navigator.onLine, widgetToken: null
+  csv: null, online: navigator.onLine, widgetToken: null,
+  abschluss: null, monatGewaehlt: false
 };
 let lastWidgetJson = '';
 // Korrektur-Link (#import=…): wird beim Start gemerkt, nach dem Laden einmal zur Bestätigung angezeigt.
@@ -43,6 +44,10 @@ let unsubs = [];
 
 /* ---------- Helpers ---------- */
 function thisMonth() { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`; }
+// Budgetmonat: läuft von Gehalt zu Gehalt. Nach „Monat abschließen“ (einstellungen/abschluss {bis, ab})
+// gilt der Folgemonat als aktuell, und alles ab dem Gehaltstag zählt schon dorthin.
+function budgetMonth() { const a = S.abschluss; const nxt = a ? shiftMonth(a.bis, 1) : null; return nxt && nxt > thisMonth() ? nxt : thisMonth(); }
+function monatFor(datum) { const a = S.abschluss; const mk = datum.slice(0, 7); return a && a.ab && mk <= a.bis && datum >= a.ab ? shiftMonth(a.bis, 1) : mk; }
 function today() { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; }
 function shiftMonth(mk, n) { const [y, m] = mk.split('-').map(Number); const d = new Date(y, m - 1 + n, 1); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`; }
 function monthLabel(mk, short) { const [y, m] = mk.split('-').map(Number); return new Date(y, m - 1, 1).toLocaleDateString('de-DE', short ? { month: 'short' } : { month: 'long', year: 'numeric' }); }
@@ -81,9 +86,9 @@ function widgetSummary(mk) {
   const [y, m] = mk.split('-').map(Number);
   const days = new Date(y, m, 0).getDate();
   const tage = Array(days).fill(0);
-  c.b.filter((x) => x.typ === 'flex').forEach((x) => { const d = +x.datum.slice(8, 10); if (d >= 1 && d <= days) tage[d - 1] = round2(tage[d - 1] + x.betrag); });
+  c.b.filter((x) => x.typ === 'flex').forEach((x) => { const d = x.datum.slice(0, 7) === mk ? +x.datum.slice(8, 10) : 1; if (d >= 1 && d <= days) tage[d - 1] = round2(tage[d - 1] + x.betrag); });
   const kategorien = S.kategorien.flex.map((k) => ({ name: k, ausg: round2(c.b.filter((x) => x.typ === 'flex' && x.kat === k).reduce((s, x) => s + x.betrag, 0)) }));
-  return { angelegt: c.exists, verfuegbar: c.verfuegbar, ausgegeben: round2(c.flex), einmal: round2(c.einmal), sonder: round2(c.sonder), noch: c.saldo, kategorien, tage };
+  return { angelegt: c.exists, einnahmen: round2(c.ein), fixkosten: round2(-c.fix), uebertrag: round2(c.uebertrag), verfuegbar: c.verfuegbar, ausgegeben: round2(c.flex), einmal: round2(c.einmal), sonder: round2(c.sonder), noch: c.saldo, kategorien, tage };
 }
 function scheduleWidget() {
   clearTimeout(widgetTimer);
@@ -91,8 +96,9 @@ function scheduleWidget() {
 }
 async function writeWidget() {
   if (!S.widgetToken || !S.loaded.monate || !S.loaded.buchungen || !Object.keys(S.monate).length) return;
-  const now = thisMonth();
-  const monate = { [now]: widgetSummary(now), [shiftMonth(now, 1)]: widgetSummary(shiftMonth(now, 1)) };
+  const now = thisMonth(); const akt = budgetMonth();
+  const monate = { aktuell: akt };
+  for (const mk of [now, akt, shiftMonth(akt, 1)]) monate[mk] = widgetSummary(mk);
   const json = JSON.stringify(monate);
   if (json === lastWidgetJson) return;
   try { await setDoc(doc(db, 'widget', S.widgetToken), { json, stand: new Date().toISOString() }); lastWidgetJson = json; } catch (e) { /* offline: nächster Versuch bei der nächsten Änderung */ }
@@ -120,6 +126,11 @@ function subscribe() {
     S.buchungen = a; S.loaded.buchungen = true; render(); scheduleWidget(); maybeImport();
   }, onErr));
   unsubs.push(onSnapshot(doc(db, 'einstellungen', 'regeln'), (d) => { S.regeln = d.exists() ? (d.data().regeln || []) : []; render(); }, onErr));
+  unsubs.push(onSnapshot(doc(db, 'einstellungen', 'abschluss'), (d) => {
+    S.abschluss = d.exists() ? d.data() : null;
+    if (!S.monatGewaehlt) S.monat = budgetMonth();
+    render(); scheduleWidget();
+  }, onErr));
   unsubs.push(onSnapshot(doc(db, 'einstellungen', 'widget'), (d) => { S.widgetToken = d.exists() ? d.data().token : null; scheduleWidget(); }, onErr));
   const hm = location.hash.match(/widget=([A-Za-z0-9_-]{16,64})/);
   if (hm) { setDoc(doc(db, 'einstellungen', 'widget'), { token: hm[1] }).then(() => toast('Widget verbunden')); history.replaceState(null, '', location.pathname); }
@@ -161,7 +172,7 @@ async function maybeImport() {
   const ok = await confirmDlg(p.titel || 'Korrekturen übernehmen?', lines.join('\n'), `${lines.length} übernehmen`);
   if (!ok) return;
   const batch = writeBatch(db);
-  for (const x of neu) batch.set(doc(db, 'buchungen', newId()), { datum: x.datum, monat: x.datum.slice(0, 7), betrag: round2(x.betrag), typ: x.typ, kat: x.kat, text: x.text || '', pay: x.pay === 'bar' ? 'bar' : 'konto', quelle: 'korrektur', erstellt: Date.now() });
+  for (const x of neu) batch.set(doc(db, 'buchungen', newId()), { datum: x.datum, monat: x.monat || monatFor(x.datum), betrag: round2(x.betrag), typ: x.typ, kat: x.kat, text: x.text || '', pay: x.pay === 'bar' ? 'bar' : 'konto', quelle: 'korrektur', erstellt: Date.now() });
   for (const x of set) batch.update(doc(db, 'buchungen', x.hit.id), { betrag: round2(x.betrag) });
   for (const x of del) batch.delete(doc(db, 'buchungen', x.hit.id));
   await batch.commit();
@@ -274,9 +285,15 @@ const VIEWS = {
       const catList = Object.entries(cats).sort((a, b) => b[1] - a[1]);
       const max = catList.length ? catList[0][1] : 1;
       const pct = c.verfuegbar > 0 ? Math.min(100, Math.max(0, (c.ausgegeben / c.verfuegbar) * 100)) : 100;
-      const isNow = S.monat === thisMonth();
+      const isNow = S.monat === budgetMonth();
       const [y, m] = S.monat.split('-').map(Number);
-      const left = isNow ? new Date(y, m, 0).getDate() - new Date().getDate() : null;
+      const left = isNow && S.monat === thisMonth() ? new Date(y, m, 0).getDate() - new Date().getDate() : null;
+      const a = S.abschluss;
+      const closed = a && S.monat <= a.bis;
+      const canClose = isNow && (new Date().getDate() >= 20 || thisMonth() > S.monat);
+      const closeBar = closed
+        ? `<div class="msg" style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap"><span>Abgeschlossen${a.ab && S.monat === a.bis ? ` (Gehalt am ${fmtDate(a.ab)})` : ''} · Rest ist in den ${monthLabel(shiftMonth(S.monat, 1), true).replace('.', '')} übertragen</span>${S.monat === a.bis ? '<button class="btn ghost small" data-act="oeffnen">Wieder öffnen</button>' : ''}</div>`
+        : canClose ? `<button class="btn ghost" data-act="abschliessen" style="width:100%">${monthLabel(S.monat, true).replace('.', '')} abschließen (Gehalt ist da)</button>` : '';
       return `${monthHeader()}${emptyState()}
       ${!c.exists ? missingMonth() : `
       <div class="grid2">
@@ -285,8 +302,9 @@ const VIEWS = {
             <span class="lbl">Noch verfügbar</span>
             <span class="big ${c.saldo < 0 ? 'neg' : ''}">${eur(c.saldo, true)}</span>
             <div class="track"><div style="width:${pct}%"></div></div>
-            <span class="sub">${eur(c.ausgegeben, true)} von ${eur(c.verfuegbar, true)} ausgegeben${c.uebertrag ? ` · inkl. ${eur(c.uebertrag, true)} Übertrag aus ${monthLabel(shiftMonth(S.monat, -1), true).replace('.', '')}` : ''}${left !== null ? ` · noch ${left} Tage` : ''}</span>
+            <span class="sub">${eur(c.ausgegeben, true)} von ${eur(c.verfuegbar, true)} ausgegeben${c.uebertrag ? ` · inkl. ${eur(c.uebertrag, true)} Übertrag aus ${monthLabel(shiftMonth(S.monat, -1), true).replace('.', '')}` : ''}${left !== null ? ` · noch ${left} ${left === 1 ? 'Tag' : 'Tage'}` : ''}</span>
           </div>
+          ${closeBar}
           <div class="grid4">
             <div class="tile"><span>Einnahmen${c.uebertrag ? ' + Übertrag' : ''}</span><span>${eur(c.ein + c.uebertrag, true)}</span></div>
             <div class="tile"><span>Fixkosten</span><span>${eur(-c.fix, true)}</span></div>
@@ -389,7 +407,7 @@ const VIEWS = {
       const y = S.jahr;
       const months = Array.from({ length: 12 }, (_, i) => `${y}-${String(i + 1).padStart(2, '0')}`).filter((m) => S.monate[m]);
       // Saldo hier ohne Übertrag, damit die Jahressumme nichts doppelt zählt.
-      const rows = months.map((m) => { const c = calc(m); return { m, ...c, saldo: c.saldoMonat, plan: m > thisMonth() }; });
+      const rows = months.map((m) => { const c = calc(m); return { m, ...c, saldo: c.saldoMonat, plan: m > budgetMonth() }; });
       const tot = rows.reduce((a, r) => ({ ein: a.ein + r.ein, fix: a.fix + r.fix, flex: a.flex + r.flex, es: a.es + r.einmal - r.sonder, saldo: a.saldo + (r.plan ? 0 : r.saldo) }), { ein: 0, fix: 0, flex: 0, es: 0, saldo: 0 });
       const done = rows.filter((r) => !r.plan);
       const maxAbs = Math.max(1, ...done.map((r) => Math.abs(r.saldo)));
@@ -530,7 +548,7 @@ async function saveEntry() {
   if (!d.kat) return fail('Bitte eine Kategorie wählen.');
   if (!d.datum) return fail('Bitte ein Datum wählen.');
   const id = d.id || newId();
-  const data = { datum: d.datum, monat: d.datum.slice(0, 7), betrag: round2(d.betrag), typ: d.typ, kat: d.kat, text: (d.text || '').trim(), pay: d.pay || 'konto', quelle: d.quelle || 'manuell', erstellt: d.erstellt || Date.now() };
+  const data = { datum: d.datum, monat: monatFor(d.datum), betrag: round2(d.betrag), typ: d.typ, kat: d.kat, text: (d.text || '').trim(), pay: d.pay || 'konto', quelle: d.quelle || 'manuell', erstellt: d.erstellt || Date.now() };
   if (d.csvKey) data.csvKey = d.csvKey;
   document.getElementById('dlg').close();
   setDoc(doc(db, 'buchungen', id), data).catch((e) => { S.error = 'Speichern fehlgeschlagen: ' + (e.message || e); render(); });
@@ -651,7 +669,7 @@ async function applyCsv() {
     if (r.action === 'fixadd') { fixAdds.push(r); continue; }
     const [typ, kat] = r.action.split('|');
     const id = newId();
-    batch.set(doc(db, 'buchungen', id), { datum: r.datum, monat: r.datum.slice(0, 7), betrag: round2(Math.abs(r.betrag)), typ, kat, text: r.empf || r.text, pay: 'konto', quelle: 'csv', csvKey: `${r.datum}|${r.betrag}|${r.empf}`, erstellt: Date.now() });
+    batch.set(doc(db, 'buchungen', id), { datum: r.datum, monat: monatFor(r.datum), betrag: round2(Math.abs(r.betrag)), typ, kat, text: r.empf || r.text, pay: 'konto', quelle: 'csv', csvKey: `${r.datum}|${r.betrag}|${r.empf}`, erstellt: Date.now() });
     n++;
     if (r.status === 'unbekannt' && r.remember && r.key && !newRules.some((q) => q.muster === r.key)) newRules.push({ muster: r.key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), kat, typ });
   }
@@ -702,6 +720,29 @@ function exportCsv() {
   S.buchungen.filter((b) => b.monat.startsWith(`${y}-`)).slice().sort((a, b) => a.datum.localeCompare(b.datum)).forEach((b) => { out += [b.datum.split('-').reverse().join('.'), b.monat, TYP_LABEL[b.typ], q(b.kat), q(b.text), n(b.typ === 'sonder' ? b.betrag : -b.betrag), b.pay === 'bar' ? 'bar' : 'Konto'].join(';') + '\n'; });
   download(`Haushaltsbuch_${y}.csv`, out, 'text/csv;charset=utf-8');
 }
+async function closeMonth(mk) {
+  const nxt = shiftMonth(mk, 1);
+  if (!S.monate[nxt]) await createMonth(nxt);
+  let dlg = document.getElementById('cdlg');
+  if (!dlg) { dlg = document.createElement('dialog'); dlg.id = 'cdlg'; document.body.appendChild(dlg); }
+  const c = calc(mk);
+  dlg.innerHTML = `<div class="dlg"><h3>${esc(monthLabel(mk))} abschließen?</h3>
+    <div class="sub" style="font-size:13px;line-height:1.5">Ab dann zeigen App und Widget den ${esc(monthLabel(nxt))}. Der Rest von ${esc(eur(c.saldo))} wird übertragen. Was du ab dem Gehaltstag kaufst, zählt schon zum ${esc(monthLabel(nxt, true).replace('.', ''))}.</div>
+    <label class="f">Gehalt kam am<input class="i" id="c-ab" type="date" value="${esc(today())}"></label>
+    <div class="acts"><button class="btn ghost" id="c-no">Abbrechen</button><button class="btn red" id="c-ok">Abschließen</button></div></div>`;
+  dlg.showModal();
+  dlg.querySelector('#c-no').onclick = () => dlg.close();
+  dlg.querySelector('#c-ok').onclick = async () => {
+    const ab = dlg.querySelector('#c-ab').value || today(); dlg.close();
+    // Buchungen ab dem Gehaltstag, die noch im alten Monat stehen, wandern mit.
+    const batch = writeBatch(db); let n = 0;
+    S.buchungen.filter((b) => b.monat === mk && b.datum >= ab).forEach((b) => { batch.update(doc(db, 'buchungen', b.id), { monat: nxt }); n++; });
+    batch.set(doc(db, 'einstellungen', 'abschluss'), { bis: mk, ab });
+    await batch.commit();
+    S.monatGewaehlt = false;
+    toast(`${monthLabel(mk)} abgeschlossen${n ? `, ${n} ${n === 1 ? 'Buchung' : 'Buchungen'} in den ${monthLabel(nxt, true).replace('.', '')} verschoben` : ''}`);
+  };
+}
 function confirmDlg(title, text, okLabel) {
   return new Promise((resolve) => {
     let dlg = document.getElementById('cdlg');
@@ -725,7 +766,16 @@ document.addEventListener('click', async (ev) => {
   try {
     switch (a) {
       case 'nav': S.view = t.dataset.v; S.error = ''; render(); window.scrollTo(0, 0); break;
-      case 'mon': S.monat = shiftMonth(S.monat, +t.dataset.d); render(); break;
+      case 'mon': S.monat = shiftMonth(S.monat, +t.dataset.d); S.monatGewaehlt = true; render(); break;
+      case 'abschliessen': await closeMonth(S.monat); break;
+      case 'oeffnen': {
+        if (await confirmDlg(`${monthLabel(S.monat)} wieder öffnen?`, 'Dann zeigen App und Widget wieder diesen Monat als aktuell. Buchungen bleiben, wo sie sind.', 'Wieder öffnen')) {
+          const prev = shiftMonth(S.monat, -1);
+          if (S.monate[prev]) await setDoc(doc(db, 'einstellungen', 'abschluss'), { bis: prev, ab: null }); else await deleteDoc(doc(db, 'einstellungen', 'abschluss'));
+          S.monatGewaehlt = false; toast(`${monthLabel(S.monat)} ist wieder offen`);
+        }
+        break;
+      }
       case 'jahr': S.jahr += +t.dataset.d; render(); break;
       case 'neu': openEntry(null); break;
       case 'edit': openEntry(t.dataset.id); break;
